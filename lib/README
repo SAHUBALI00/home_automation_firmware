@@ -1,0 +1,256 @@
+# Prompt: ESP32 firmware for a voice-controlled home automation project
+
+Write the complete ESP32 firmware for this system. The Android app and the MQTT
+message format already exist on the other side, so the protocol below is fixed —
+implement it exactly.
+
+## What this is
+
+B.Tech ECE minor project: "Smart Home Automation with Voice Control".
+
+An Android phone does speech recognition, turns the result into a command, and
+publishes it to a public MQTT broker. This ESP32 subscribes to that broker, switches
+four loads through a relay module, and publishes back what it actually observes.
+
+The phone and the ESP32 are deliberately NOT on the same network. Both connect
+outward to the broker, so the phone can be on mobile data while the ESP32 is on
+Wi-Fi. There is no local server.
+
+## Hardware
+
+- ESP32-WROOM-32 DevKit V1
+- 4-channel relay module, opto-isolated, **ACTIVE LOW** (pin LOW = relay energised)
+- **One** ACS712-05B current sensor (185 mV/A), fitted to **channel 1 only**
+- 1 momentary push-button, to GND, for "all off"
+- Loads are 12 V DC. Channel 1 is an LED strip drawing about 0.25 A.
+
+Channels 2, 3 and 4 have no current sensor and are switched open-loop.
+
+## Pin map
+
+| Function | GPIO |
+|---|---|
+| Relay channel 1 | 16 |
+| Relay channel 2 | 17 |
+| Relay channel 3 | 18 |
+| Relay channel 4 | 19 |
+| Current sensor, channel 1 | 34 |
+| Master all-off button | 23 (INPUT_PULLUP, active low) |
+| Status LED | 2 (on-board) |
+
+Use a per-channel sensor pin array with -1 meaning "no sensor fitted":
+
+```cpp
+const int CH_SENSOR[NUM_CH] = { 34, -1, -1, -1 };
+```
+
+A second sensor may be added later, so keep all sensing code array-driven rather than
+hard-coded to channel 1.
+
+Sensor pins MUST be on ADC1 (GPIO 32–39). ADC2 stops working once Wi-Fi is active —
+this is an ESP32 hardware limitation, not a bug to work around. Note that GPIO 34–39
+are input-only and have **no internal pull-up or pull-down**, so a disconnected sensor
+pin floats and reads an arbitrary low value (measured: ~147 mV). The firmware must
+detect that condition — see "sensor health" below.
+
+## THE CENTRAL DESIGN RULE
+
+**Commanded state and measured state are two different things. Never collapse them
+into one value.**
+
+- *Commanded state* = what the user asked for, what the GPIO is set to.
+- *Measured state* = what the current sensor says is actually happening.
+
+Publish both. The app shows the commanded state as the toggle position and the
+measured state as a verification badge.
+
+The entire point of the sensor is to distinguish these four cases:
+
+| Commanded | Current flowing | Meaning |
+|---|---|---|
+| ON | yes | normal |
+| ON | **no** | **fault** — blown load, loose wire, failed relay |
+| OFF | no | normal |
+| OFF | **yes** | **fault** — welded relay contact |
+
+If you report "off" when a channel is commanded on but draws no current, rows 2 and 3
+become indistinguishable and the feature is worthless. Do not do that.
+
+## MQTT
+
+```
+broker:   test.mosquitto.org
+port:     1883
+TLS:      none
+username: none
+password: none
+
+topic cmd    = home/tushar-bpit-xxaa/cmd      (ESP32 subscribes)
+topic state  = home/tushar-bpit-xxaa/state    (ESP32 publishes)
+topic status = home/tushar-bpit-xxaa/status   (ESP32 last will)
+```
+
+Put the topic prefix in one constant.
+
+**Client ID** must be unique — derive it from the MAC address. Two clients sharing an
+ID on a public broker disconnect each other in a loop.
+
+**Last will**: register `offline` (retained) on the status topic at connect time, and
+publish `online` (retained) once connected. The broker then announces the device's
+disappearance automatically if it drops off.
+
+### Commands received on `cmd`
+
+```json
+{"ch":3,"val":1}        // channel 1-4, val 0 or 1
+{"cmd":"all_off"}
+{"cmd":"status"}
+```
+
+Validate everything. Channel outside 1–4, val not 0/1, malformed JSON, missing
+fields — discard and log, never act on it.
+
+### State published to `state`
+
+```json
+{
+  "ch":    [1,0,0,0],
+  "flow":  [1,-1,-1,-1],
+  "mA":    [254,-1,-1,-1],
+  "fault": 0,
+  "up":    412
+}
+```
+
+- `ch` — commanded state per channel, 0 or 1
+- `flow` — measured state per channel:
+  - `1` = current confirmed flowing
+  - `0` = no current flowing
+  - `-1` = no sensor fitted on this channel (channels 2–4)
+  - `-2` = sensor fitted but its reading is implausible (disconnected or dead)
+- `mA` — measured current in milliamps; `-1` where no sensor, `-1` where sensor faulty
+- `fault` — 1 if any sensed channel disagrees with its command, per the table above.
+  A `-2` sensor state is a sensor fault, not a load fault: report it in `flow`, and do
+  not let it raise the load `fault` flag.
+- `up` — seconds since boot
+
+Publish retained after any state change. Publish the periodic heartbeat NOT retained —
+no point rewriting the broker's retained store every 30 seconds.
+
+## Current sensing — real measured values from this hardware
+
+These came from characterising the actual sensor on the actual load. Use them rather
+than datasheet ideals.
+
+- Zero-current output measured **2525 mV**, not the datasheet's 2500 mV. Per-chip
+  offset is normal. **Measure the zero at startup; never hard-code it.**
+- Noise floor after averaging: readings sit between **−2 and +1 mV** of zero
+- The LED strip on channel 1 produces **+47 mV** (≈ 0.25 A)
+- **Detection threshold: 20 mV on**, 12 mV off (hysteresis)
+
+### Use SIGNED comparison, never abs()
+
+The sign carries information. With the relay energised and the load disconnected, this
+hardware reads about **−22 mV** — a known artifact of the relay coil disturbing the
+measurement. Taking `abs()` would turn that into +22 mV and report current flowing on
+an empty channel.
+
+So: `delta = reading_mV - zero_mV`, signed, compared directly against a positive
+threshold. **Sensor polarity therefore matters** — IP+ and IP- must stay wired as they
+are, so that real load current produces a positive delta. Note this in a comment.
+
+### Implementation requirements
+
+1. Use `analogReadMilliVolts()`, not raw `analogRead()`. It applies the chip's factory
+   ADC calibration and is far more accurate than scaling counts by hand.
+
+2. Average ~400 samples per reading with ~200 µs between them. Use ~1000 samples for
+   the startup zero measurement, since that baseline anchors everything.
+
+3. **Sensor health check.** A valid reading sits near 2525 mV. If a reading falls
+   outside **2000–3000 mV**, the sensor is disconnected or dead: report `flow: -2` and
+   `mA: -1` for that channel, and do not evaluate a load fault on it.
+
+4. **Validate the startup zero.** If the zero measured at boot is outside
+   **2200–2800 mV**, do not store it. Mark that channel's sensor unavailable and
+   report `flow: -2`. Without this check, a loose sensor wire at power-up stores
+   ~147 mV as the baseline, and every later reading then looks like +2378 mV — about
+   12.8 A of phantom current on a switched-off channel.
+
+5. **Confirmation filtering.** Do not flip the reported measured state on a single
+   reading. Require **3 consecutive readings** on the same side of the threshold
+   before changing `flow`. Combined with the hysteresis band (20 mV to assert, 12 mV
+   to clear) this prevents the state flapping.
+
+6. **Auto-rezero for thermal drift.** The ACS712's zero point moves as it warms up
+   (1–2 mV/°C). On each heartbeat, for any sensed channel commanded OFF for at least
+   2 seconds, nudge its stored zero toward the present reading with a slow filter
+   (`zero = (zero * 15 + reading) / 16`). Without this, drift eventually pushes the
+   off-state delta past the threshold and produces phantom faults. The slow filter
+   stops one bad sample poisoning the baseline. Skip rezeroing if the reading fails
+   the health check.
+
+7. **Settle delay before measuring.** A relay takes milliseconds to actuate, and an
+   inductive load longer to stabilise. Measuring immediately after switching gives a
+   false "no current" reading. Wait **250 ms**, then measure and publish.
+
+   Do this WITHOUT blocking: store a target `millis()` value and check it in `loop()`.
+   Do not `delay()` inside the MQTT callback — the client must keep servicing its
+   connection.
+
+## Other behaviour
+
+**Boot safety.** ESP32 pins float during reset, which an active-low relay module reads
+as "on" — so all four relays click on at every power-up unless prevented. In `setup()`,
+write the OFF level to each pin BEFORE calling `pinMode(OUTPUT)`, then write it again
+after. This runs before anything else.
+
+**All-off staggering.** When switching all four channels off, space them ~100 ms apart.
+Four relay coils releasing simultaneously sags the 5 V rail.
+
+**Master button.** Debounce in firmware (~50 ms). A press performs the same all-off as
+the MQTT command, and publishes state afterwards. Local and remote control must act on
+the same state, never diverge.
+
+**Reconnection.** Handle both Wi-Fi and MQTT dropping. Retry MQTT every 3 seconds
+without blocking. If Wi-Fi fails to connect for 30 seconds at startup, restart the
+chip. Keep Wi-Fi connection logic in its own function — a SoftAP fallback will be
+added later.
+
+**Status LED** on GPIO 2: solid when MQTT is connected, off when not.
+
+## Constraints
+
+- No `delay()` in `loop()` except the deliberate 100 ms stagger inside all-off.
+  `mqtt.loop()` must run constantly or messages are missed.
+- Build JSON with ArduinoJson into a fixed `char` buffer. Do not concatenate Arduino
+  `String` objects — that fragments the heap and crashes after hours of uptime.
+- Set the PubSubClient buffer to 512 bytes; the default 256 is tight for this payload.
+- Libraries: `PubSubClient` (knolleary) and `ArduinoJson` v7 (bblanchon). Nothing else.
+
+## Deliverables
+
+- `platformio.ini` for `esp32doit-devkit-v1`, Arduino framework, with `lib_deps`
+- `src/main.cpp` — the complete firmware
+- Wi-Fi credentials and the topic prefix as clearly marked constants at the top
+- Brief comments explaining any non-obvious decision. Do not comment the obvious.
+
+Write complete, compilable code. No `// TODO` or placeholder bodies.
+
+## Acceptance tests
+
+The firmware is correct when all of these hold:
+
+1. Pressing reset with loads connected causes **no relay clicks**.
+2. `{"ch":1,"val":1}` switches channel 1 on and publishes `ch:[1,0,0,0]`,
+   `flow:[1,-1,-1,-1]`, `fault:0`.
+3. With channel 1 on, physically disconnecting the load makes the next published state
+   show `flow:[0,...]` and `fault:1`, while `ch` still reads `[1,0,0,0]`.
+4. Unplugging the sensor's signal wire produces `flow:[-2,...]`, and does NOT produce a
+   load fault.
+5. Booting with the sensor disconnected does not store a bad zero — the channel
+   reports `flow:-2` rather than a large phantom current.
+6. Channels 2, 3 and 4 always publish `flow:-1` and `mA:-1` and never raise a fault.
+7. Pulling power causes the broker to deliver `offline` on the status topic.
+8. Malformed JSON, out-of-range channel, or bad `val` change no outputs.
+9. The device runs for an hour with no phantom faults as the sensor warms up.
